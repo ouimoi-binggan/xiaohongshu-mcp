@@ -98,7 +98,9 @@ type SearchAction struct {
 }
 
 func NewSearchAction(page *rod.Page) *SearchAction {
-	pp := page.Timeout(60 * time.Second)
+	// MCP 网关本身通常在 60 秒左右截止。这里必须更短，给服务端留下
+	// 序列化和返回错误的时间，不能让 Rod 把整个请求拖到网关超时。
+	pp := page.Timeout(35 * time.Second)
 
 	return &SearchAction{page: pp}
 }
@@ -110,14 +112,19 @@ func (s *SearchAction) Search(ctx context.Context, keyword string, filters ...Fi
 		return nil, err
 	}
 
-	// 注意 .Context(ctx) 会替换掉 NewSearchAction 里设的 60s deadline，必须在其后重新 Timeout，
-	// 否则搜索页不 stable 时 MustWaitStable/MustWait 会永久挂起（无 deadline 可依赖）。
-	page := s.page.Context(ctx).Timeout(60 * time.Second)
+	// 注意 .Context(ctx) 会替换掉 NewSearchAction 里设的 deadline，必须在其后重新 Timeout。
+	page := s.page.Context(ctx).Timeout(35 * time.Second)
 
 	searchURL := makeSearchURL(keyword)
-	page.MustNavigate(searchURL)
-	page.MustWaitStable()
-	page.MustWait(`() => window.__INITIAL_STATE__ !== undefined`)
+	if err := page.Navigate(searchURL); err != nil {
+		return nil, fmt.Errorf("打开搜索页失败: %w", err)
+	}
+	// 搜索页长期保留埋点、图片和推荐流请求，网络意义上可能永远不会 stable。
+	// 旧实现的 MustWaitStable 因此会把一次已经出结果的搜索一直拖到 MCP 超时。
+	// 我们只等真正需要的 search.feeds 状态，并给它独立的短截止时间。
+	if err := waitSearchFeedsReady(page, 22*time.Second); err != nil {
+		return nil, err
+	}
 	humanize.Delay(ctx, humanize.AfterNavigate)
 
 	if len(pending) > 0 {
@@ -186,6 +193,24 @@ func (s *SearchAction) Search(ctx context.Context, keyword string, filters ...Fi
 	}
 
 	return onlyNotes(feeds), nil
+}
+
+// waitSearchFeedsReady 等待搜索结果状态出现，而不是等待整个页面网络静默。
+// feeds 可以是空数组；只要容器已经建立，就说明页面完成了这次搜索。
+func waitSearchFeedsReady(page *rod.Page, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		res, err := page.Eval(`() => {
+			const f = window.__INITIAL_STATE__?.search?.feeds;
+			if (!f) return false;
+			return f.value !== undefined || f._value !== undefined;
+		}`)
+		if err == nil && res.Value.Bool() {
+			return nil
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return fmt.Errorf("等待搜索结果超时（%s）", timeout)
 }
 
 // feedIDsJS 读当前结果集的 id 列表，用来判断数据有没有换一批。
